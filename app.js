@@ -7,8 +7,10 @@
   let words = loadWords(), filter = 'all', quiz = null, pendingImport = [], toastTimer;
 
   function loadWords() {
-    try { const data = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); return Array.isArray(data) ? data.filter(w => w && w.id && w.word).map(w => ({ id:String(w.id), word:String(w.word), meaning:String(w.meaning || PLACEHOLDER), context:String(w.context || ''), mastered:Boolean(w.mastered), createdAt:Number(w.createdAt) || Date.now() })) : []; }
-    catch { return []; }
+    try {
+      const data = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+      return Array.isArray(data) ? data.filter(w => w && w.id && w.word).map(w => ({ id:String(w.id), word:String(w.word), meaning:String(w.meaning || PLACEHOLDER), context:String(w.context || ''), mastered:Boolean(w.mastered), createdAt:Number(w.createdAt) || Date.now() })) : [];
+    } catch { return []; }
   }
   function save() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(words)); return true; } catch { showToast('保存失败：浏览器存储空间可能已满'); return false; } }
   function escapeHtml(value) { return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
@@ -34,30 +36,52 @@
     $('strong',empty).textContent=noMatch?'没有找到匹配的单词':'这里还没有单词'; $('p',empty).textContent=noMatch?'试试其他搜索词，或切换筛选条件。':'上传一份词汇表，或手动添加你的第一个单词。'; $('#empty-add-word').style.display=noMatch?'none':'';
   }
 
-  function stripMarkup(text) { return String(text).replace(/<[^>]*>/g,' ').replace(/&nbsp;/g,' ').replace(/\s+/g,' ').trim(); }
+  // Import parsing: vocabulary items may be phrases (e.g. "look forward to"),
+  // and their Chinese gloss often has no part-of-speech marker.
+  const ENGLISH_ITEM = /^[A-Za-z][A-Za-z'’.-]*(?:\s+[A-Za-z][A-Za-z'’.-]*){0,11}$/;
+  const HEADERS = /^(word|words|english|vocabulary|phrase|单词|英文|词汇|短语|词组|释义|中文|meaning|translation)$/i;
+  function isEnglishItem(value) { const text=normalize(value); return text.length<=100 && ENGLISH_ITEM.test(text); }
+  function isHeader(value) { return HEADERS.test(normalize(value).replace(/[：:]$/,'')); }
   function parseLine(line) {
-    const raw=normalize(line); if(!raw)return null;
-    if(/^(word|单词|英文|english|vocabulary|释义|中文|meaning|translation)(?:\s*[,，\t|：:]|$)/i.test(raw))return null;
+    const raw=normalize(line).replace(/\s+/g,' '); if(!raw)return null;
+    const first=raw.split(/[\t|｜,，;；]/,1)[0]; if(isHeader(first))return null;
     let word='',meaning='',context='';
-    const separators=[/\t+/,/\s*[|｜]\s*/,/\s*[,，;；]\s*/,/\s+[—–-]\s+/];
-    for(const sep of separators){const idx=raw.search(sep);if(idx>0){const parts=raw.split(sep);if(parts.length>=2){const left=normalize(parts.shift()),right=normalize(parts.join(' / '));if(/^[A-Za-z][A-Za-z '-]{0,59}$/.test(left)){word=left;meaning=right;break;}}}}
-    if(!word){const m=raw.match(/^([A-Za-z][A-Za-z'-]{0,59})(?:\s{2,}|\s+)([\u3400-\u9fff].*|\/[\s\S]*|\([^)]*\).*)$/);if(m){word=m[1];meaning=m[2];}}
-    if(!word){const m=raw.match(/^([A-Za-z][A-Za-z'-]{0,59})\s+(.+)$/);if(m&&/[\u3400-\u9fff]/.test(m[2])){word=m[1];meaning=m[2];}}
-    if(!word&&/^[A-Za-z][A-Za-z'-]{0,59}$/.test(raw))word=raw;
-    if(!word){const tokens=raw.match(/[A-Za-z][A-Za-z'-]{1,39}/g)||[];if(tokens.length===1){word=tokens[0];meaning=normalize(raw.replace(tokens[0],''));}}
-    if(!word)return null;
-    if(meaning&&/[A-Za-z][A-Za-z'-]{2,}/.test(meaning)&&!/[\u3400-\u9fff]/.test(meaning)&&meaning.length<80)context=meaning;
-    return {word:normalize(word),meaning:normalize(meaning)||PLACEHOLDER,context};
+    // Delimited files and pasted lists: phrase, then optional Chinese meaning.
+    const delimited=String(line).match(/^\s*(.+?)\s*(?:\t+|[|｜]|[,，;；])\s*(.*?)\s*$/);
+    if(delimited && isEnglishItem(delimited[1])) { word=normalize(delimited[1]); meaning=normalize(delimited[2]); }
+    // Free-form text: identify a complete English word/phrase before its Chinese gloss.
+    if(!word) {
+      const m=raw.match(/^([A-Za-z][A-Za-z'’.-]*(?:\s+[A-Za-z][A-Za-z'’.-]*){0,11})\s+(?=[\u3400-\u9fff（(\/])(.+)$/);
+      if(m && isEnglishItem(m[1])) { word=m[1]; meaning=m[2]; }
+    }
+    // A phrase on its own is still a valid vocabulary entry, with meaning to be filled later.
+    if(!word && isEnglishItem(raw)) word=raw;
+    if(!word) return null;
+    meaning=normalize(meaning);
+    if(meaning && !/[\u3400-\u9fff]/.test(meaning) && /[A-Za-z]/.test(meaning) && meaning.length<100) { context=meaning; meaning=''; }
+    return {word:normalize(word),meaning:meaning||PLACEHOLDER,context};
   }
   function parseRows(rows) {
     const found=[];
-    for(const row of rows){let cells=Array.isArray(row)?row.map(v=>String(v??'').trim()):[String(row??'')];while(cells.length&&cells[0]==='')cells.shift();if(!cells.length)continue;
-      if(cells.length>1&&/^[A-Za-z][A-Za-z '-]{0,59}$/.test(cells[0].trim())){const word=normalize(cells[0]),meaning=normalize(cells[1]||''),context=cells.slice(2).map(normalize).filter(Boolean).join(' / ');if(/^(word|english|vocabulary)$/i.test(word)||/^(单词|英文)$/i.test(word))continue;found.push({word,meaning:meaning||PLACEHOLDER,context});continue;}
-      const item=parseLine(cells.join(' '));if(item)found.push(item);
+    for(const row of rows) {
+      const cells=(Array.isArray(row)?row:[row]).map(v=>String(v??'').trim());
+      while(cells.length && !cells[0])cells.shift();
+      if(!cells.length || cells.every(v=>!v))continue;
+      if(cells.length>1 && isHeader(cells[0]))continue;
+      // Excel columns may contain a multiword phrase in the first column and a
+      // Chinese definition without any POS abbreviation in the next column.
+      if(cells.length>1 && isEnglishItem(cells[0])) {
+        const word=normalize(cells[0]), meaning=normalize(cells[1]||''), context=cells.slice(2).map(normalize).filter(Boolean).join(' / ');
+        found.push({word,meaning:meaning||PLACEHOLDER,context});
+        continue;
+      }
+      const item=parseLine(cells.join(' ')); if(item)found.push(item);
     }
-    const unique=new Map();for(const item of found){const key=item.word.toLowerCase();if(!unique.has(key)||unique.get(key).meaning===PLACEHOLDER&&item.meaning!==PLACEHOLDER)unique.set(key,item);}return [...unique.values()];
+    const unique=new Map();
+    for(const item of found){const key=item.word.toLowerCase();if(!unique.has(key)||unique.get(key).meaning===PLACEHOLDER&&item.meaning!==PLACEHOLDER)unique.set(key,item);}
+    return [...unique.values()];
   }
-  function parseText(text) { return parseRows(String(text).replace(/\r/g,'').split('\n').map(line=>line.split(/\t|\s*[,，|｜]\s*/))); }
+  function parseText(text) { return parseRows(String(text).replace(/\r/g,'').split('\n').map(line=>line.includes('\t')?line.split('\t'):[line])); }
   async function fileToWords(file) {
     const ext=file.name.split('.').pop().toLowerCase();
     if(['xlsx','xls'].includes(ext)){if(!window.XLSX)throw Error('Excel 解析组件未加载。请联网后刷新重试。');const wb=XLSX.read(await file.arrayBuffer(),{type:'array'});return wb.SheetNames.flatMap(name=>parseRows(XLSX.utils.sheet_to_json(wb.Sheets[name],{header:1,raw:false,defval:''})));}
@@ -72,10 +96,10 @@
     const parsed=[],errors=[];for(const file of files){try{parsed.push(...await fileToWords(file));}catch(error){errors.push(`${file.name}：${error.message}`);}}
     const seen=new Set();pendingImport=parsed.filter(item=>{const key=item.word.toLowerCase();if(seen.has(key))return false;seen.add(key);return true;}).map(item=>({...item,selected:true}));
     $('#file-input').value='';
-    if(!pendingImport.length){status.textContent=errors.length?errors.join('；'):'没有识别到英文单词。TXT/CSV/Excel 建议每行一词，格式为“英文,中文释义”。';if(errors.length)showToast('文件解析失败，请查看上传区提示');return;}
+    if(!pendingImport.length){status.textContent=errors.length?errors.join('；'):'没有识别到英文单词或短语。TXT/CSV/Excel 可按“英文短语,中文释义”排列；释义不需要标注词性。';if(errors.length)showToast('文件解析失败，请查看上传区提示');return;}
     const already=pendingImport.filter(item=>words.some(w=>w.word.toLowerCase()===item.word.toLowerCase())).length;
-    $('#import-summary').textContent=`识别到 ${pendingImport.length} 个词${already?`，其中 ${already} 个已在词库中`:''}${errors.length?`；${errors.length} 个文件无法解析`:''}。请检查后点击“加入词库”。`;
-    renderImportPreview();$('#import-modal').classList.remove('hidden');status.textContent=`已识别 ${pendingImport.length} 个单词，请在弹窗中确认后加入词库。`;
+    $('#import-summary').textContent=`识别到 ${pendingImport.length} 个单词或短语${already?`，其中 ${already} 个已在词库中`:''}${errors.length?`；${errors.length} 个文件无法解析`:''}。请检查后点击“加入词库”。`;
+    renderImportPreview();$('#import-modal').classList.remove('hidden');status.textContent=`已识别 ${pendingImport.length} 个单词或短语，请在弹窗中确认后加入词库。`;
   }
   function renderImportPreview(){const list=$('#import-list');list.innerHTML=pendingImport.map((item,i)=>`<div class="import-row"><label class="import-select"><input type="checkbox" data-import-select="${i}" ${item.selected?'checked':''} aria-label="选择 ${escapeHtml(item.word)}"></label><strong class="import-word">${escapeHtml(item.word)}</strong><input class="import-meaning" data-import-meaning="${i}" value="${escapeHtml(item.meaning===PLACEHOLDER?'':item.meaning)}" placeholder="待补充释义" aria-label="${escapeHtml(item.word)} 的中文释义"><span class="import-existing">${words.some(w=>w.word.toLowerCase()===item.word.toLowerCase())?'已存在':''}</span></div>`).join('');updateImportCount();}
   function updateImportCount(){const count=pendingImport.filter(w=>w.selected).length;$('#import-count').textContent=count;$('#confirm-import').disabled=count===0;$('#select-all-words').checked=pendingImport.length>0&&pendingImport.every(w=>w.selected);}
@@ -86,8 +110,8 @@
   function shuffle(items){for(let i=items.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[items[i],items[j]]=[items[j],items[i]];}return items;}
   function createQuiz(mode){const candidates=words.filter(w=>!w.mastered);if(!candidates.length){showToast('先添加待复习的单词吧');return;}let pool=candidates;if(mode==='related'&&candidates.length>1){const seed=candidates[Math.floor(Math.random()*candidates.length)],related=candidates.filter(w=>w.id===seed.id||similarity(seed.meaning,w.meaning)>.15);if(related.length>1)pool=related;else showToast('暂时没有明显关联词组，将随机练习全部待复习词。');}quiz={order:shuffle(pool.map(w=>w.id)),index:0,current:null,answered:false,marked:false,sessionMarked:new Set()};showView('quiz');nextQuestion();}
   const FALLBACK_MEANINGS=['充满活力','谨慎小心','逐渐变化','表达观点','取得进步','保持平衡','引起关注','提供帮助','做出选择','产生影响','发现机会','解决问题'];
-  function getChoices(correct){const unique=new Map();for(const w of words){if(w.id!==correct.id&&w.meaning!==PLACEHOLDER&&w.meaning!==correct.meaning)unique.set(w.meaning,w.meaning);}const ranked=[...unique.values()].sort((a,b)=>similarity(correct.meaning,b)-similarity(correct.meaning,a));const selected=ranked.slice(0,3);for(const candidate of shuffle([...FALLBACK_MEANINGS])){if(selected.length>=3)break;if(candidate!==correct.meaning&&!selected.includes(candidate))selected.push(candidate);}return shuffle([correct.meaning,...selected]).map((meaning,i)=>({meaning,correct:meaning===correct.meaning}));}
-  function nextQuestion(){if(!quiz)return;if(quiz.index>=quiz.order.length){finishQuiz();return;}const word=words.find(w=>w.id===quiz.order[quiz.index]);if(!word){quiz.index++;nextQuestion();return;}quiz.current=word;quiz.answered=false;quiz.marked=false;$('#quiz-word').textContent=word.word;$('#quiz-pronunciation').textContent=word.context?`上下文：${word.context}`:'';$('#quiz-counter').textContent=`${quiz.index+1} / ${quiz.order.length}`;$('#progress-fill').style.width=`${quiz.index/quiz.order.length*100}%`;$('#answer-feedback').textContent='';$('#answer-feedback').className='answer-feedback';$('#next-word').disabled=true;$('#mark-word').classList.remove('marked');$('#mark-word').innerHTML='☆ <span>记住了，标记为已掌握</span>';$('#choices').innerHTML=getChoices(word).map((option,i)=>`<button class="choice-button" data-correct="${option.correct}" ${option.correct?'data-answer="right"':''}><span class="choice-letter">${String.fromCharCode(65+i)}</span>${escapeHtml(option.meaning)}</button>`).join('');}
+  function getChoices(correct){const unique=new Map();for(const w of words){if(w.id!==correct.id&&w.meaning!==PLACEHOLDER&&w.meaning!==correct.meaning)unique.set(w.meaning,w.meaning);}const ranked=[...unique.values()].sort((a,b)=>similarity(correct.meaning,b)-similarity(correct.meaning,a));const selected=ranked.slice(0,3);for(const candidate of shuffle([...FALLBACK_MEANINGS])){if(selected.length>=3)break;if(candidate!==correct.meaning&&!selected.includes(candidate))selected.push(candidate);}return shuffle([correct.meaning,...selected]).map(meaning=>({meaning,correct:meaning===correct.meaning}));}
+  function nextQuestion(){if(!quiz)return;if(quiz.index>=quiz.order.length){finishQuiz();return;}const word=words.find(w=>w.id===quiz.order[quiz.index]);if(!word){quiz.index++;nextQuestion();return;}quiz.current=word;quiz.answered=false;quiz.marked=false;$('#quiz-word').textContent=word.word;$('#quiz-pronunciation').textContent=word.context?`上下文：${word.context}`:'';$('#quiz-counter').textContent=`${quiz.index+1} / ${quiz.order.length}`;$('#progress-fill').style.width=`${quiz.index/quiz.order.length*100}%`;$('#answer-feedback').textContent='';$('#answer-feedback').className='answer-feedback';$('#next-word').disabled=true;$('#mark-word').classList.remove('marked');$('#mark-word').innerHTML='☆ <span>记住了，标记为已掌握</span>';$('#choices').innerHTML=getChoices(word).map((option,i)=>`<button class="choice-button" data-correct="${option.correct}"><span class="choice-letter">${String.fromCharCode(65+i)}</span>${escapeHtml(option.meaning)}</button>`).join('');}
   function answer(button){if(!quiz||quiz.answered)return;quiz.answered=true;const correct=button.dataset.correct==='true';$$('.choice-button').forEach(el=>{el.disabled=true;if(el.dataset.correct==='true')el.classList.add('correct');});const feedback=$('#answer-feedback');if(correct){feedback.textContent='回答正确！记住了可以标记为已掌握。';feedback.classList.add('is-correct');}else{button.classList.add('wrong');feedback.textContent=`正确释义：${quiz.current.meaning}${quiz.current.meaning===PLACEHOLDER?'（请在词库中补充释义）':''}`;feedback.classList.add('is-wrong');}$('#next-word').disabled=false;}
   function finishQuiz(){const masteredNow=quiz.sessionMarked.size;$('#progress-fill').style.width='100%';$('#quiz-word').textContent='练习完成';$('#quiz-pronunciation').textContent='本轮标记掌握 '+masteredNow+' 个单词';$('#choices').innerHTML=`<div class="completion-card"><div class="completion-icon">✦</div><strong>这一轮完成啦！</strong><p>还有 ${words.filter(w=>!w.mastered).length} 个词等待下次复习，继续加油。</p></div>`;$('#answer-feedback').textContent='';$('#quiz-actions').innerHTML='<button class="primary-button" id="quiz-home">返回学习首页 <span>→</span></button>';$('#quiz-counter').textContent='完成';$('#quiz-home').addEventListener('click',()=>{quiz=null;$('#quiz-actions').innerHTML='<button class="mark-button" id="mark-word">☆ <span>记住了，标记为已掌握</span></button><button class="next-button" id="next-word" disabled>下一题 <span>→</span></button>';bindQuizActions();showView('home');});}
   function markWord(){if(!quiz||!quiz.answered||!quiz.current||quiz.marked)return;quiz.current.mastered=true;quiz.marked=true;quiz.sessionMarked.add(quiz.current.id);save();render();$('#mark-word').classList.add('marked');$('#mark-word').innerHTML='✓ <span>已标记为掌握</span>';showToast('已加入已掌握词汇');}
